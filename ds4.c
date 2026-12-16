@@ -74188,9 +74188,18 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                   DS4_DEEPSEEK4_IMAGE_END;
             if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
                 ds4_str language = {0}, vision = {0};
-                if (!model_get_string(&e->model, "general.source.revision", &language) ||
+                /* Released checkpoints need their own encoder. A language GGUF
+                 * from any other revision (e.g. a locally modified model) keeps
+                 * the pre-pairing rule and accepts the original encoder. */
+                const bool have_language = model_get_string(&e->model, "general.source.revision", &language);
+                const bool released = have_language &&
+                    (ds4_streq(language, "df42c109f1defefcbfcedbe7d905718a12266e40") ||
+                     ds4_streq(language, "1bae0e1088993b9b82de08f59de5be5a34e42170") ||
+                     ds4_streq(language, "8108c1f477ea07125394e8be834696f6f9b13cfe"));
+                if (!have_language ||
                     !model_get_string(&e->vision_model, "general.source.revision", &vision) ||
-                    !ds4_str_eq(language, vision)) {
+                    !(ds4_str_eq(language, vision) ||
+                      (!released && ds4_streq(vision, "df42c109f1defefcbfcedbe7d905718a12266e40")))) {
                     ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
                 }
                 e->vision_start_token = e->vision_image_token = e->vision_end_token = 129264;
