@@ -3218,13 +3218,15 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
     if (gate_offset > model_size || gate_shift > model_size - gate_offset ||
         up_offset > model_size || gate_shift > model_size - up_offset ||
         down_offset > model_size || down_shift > model_size - down_offset) return 0;
-    const int32_t foreign = gate_type == 12u && down_type == 12u ? DS4_ROCM_MOE_SKIP_EXPERT : -1;
-    moe_filter_owned_pairs_kernel<<<(uint32_t)((pair_count + 255u) / 256u), 256>>>(
-        (int32_t *)selected->ptr, (float *)weights->ptr, pair_count,
-        n_total_expert, resident_expert_base, resident_expert_count, foreign);
-    if (!cuda_ok(cudaGetLastError(), "owned routed_moe pair filter")) return 0;
     const bool q4k = gate_type == 12u && down_type == 12u;
-    if (q4k && n_tokens >= 32u && resident_expert_count >= n_expert &&
+    /* MXFP4 prefill through MMQ: 40k-token TP3 prefill 161 tok/s versus
+     * 82 tok/s with the generic MXFP4 tile kernels.
+     * DS4_ROCM_TP3_MXFP4_MMQ=0 keeps the tile kernels. */
+    const char *mx_env = getenv("DS4_ROCM_TP3_MXFP4_MMQ");
+    const bool mx_mmq = gate_type == 39u && down_type == 39u &&
+        (!mx_env || atoi(mx_env) != 0);
+    const bool use_mmq = (q4k || mx_mmq) && n_tokens >= 32u &&
+        resident_expert_count >= n_expert &&
         ds4_rocm_is_gfx1151() && !g_quality_mode &&
         !getenv("DS4_ROCM_TP3_DISABLE_MMQ") &&
         expert_in_dim % 256u == 0u && expert_mid_dim % 256u == 0u &&
@@ -3232,7 +3234,15 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
         up->bytes >= pair_count * expert_mid_dim * sizeof(float) &&
         mid->bytes >= pair_count * expert_mid_dim * sizeof(float) &&
         down->bytes >= pair_count * out_dim * sizeof(float) &&
-        out->bytes >= (uint64_t)n_tokens * out_dim * sizeof(float)) {
+        out->bytes >= (uint64_t)n_tokens * out_dim * sizeof(float);
+    /* Q4_K kernels and MMQ skip foreign slots; the generic MXFP4/Q2 kernels
+     * compute them against local expert 0 with weight zero. */
+    const int32_t foreign = q4k || use_mmq ? DS4_ROCM_MOE_SKIP_EXPERT : -1;
+    moe_filter_owned_pairs_kernel<<<(uint32_t)((pair_count + 255u) / 256u), 256>>>(
+        (int32_t *)selected->ptr, (float *)weights->ptr, pair_count,
+        n_total_expert, resident_expert_base, resident_expert_count, foreign);
+    if (!cuda_ok(cudaGetLastError(), "owned routed_moe pair filter")) return 0;
+    if (use_mmq) {
         /* Prefill: MMQ over this rank's experts. Foreign slots carry a
          * nonmatching id, so the ids helper assigns them no work. */
         const uint64_t owned_gate = (uint64_t)resident_expert_count * gate_expert_bytes;
@@ -3249,7 +3259,7 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
              * mid with the up projection. Foreign slots get no work, so
              * their mid rows stay unwritten; the down MMQ and the owned sum
              * skip them as well. */
-            rc = ds4_mmq_q4_K_moe_pair_swiglu(gw, uw, (const float *)x->ptr + (uint64_t)t0 * expert_in_dim,
+            rc = (mx_mmq ? ds4_mmq_mxfp4_moe_pair_swiglu : ds4_mmq_q4_K_moe_pair_swiglu)(gw, uw, (const float *)x->ptr + (uint64_t)t0 * expert_in_dim,
                 (const int32_t *)selected->ptr + p0, (const float *)weights->ptr + p0,
                 (float *)gate->ptr + p0 * expert_mid_dim, (float *)up->ptr + p0 * expert_mid_dim,
                 (float *)mid->ptr + p0 * expert_mid_dim, NULL,
@@ -3260,7 +3270,7 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
         const uint32_t pair_cap = cap;
         for (uint64_t q0 = 0; rc == 0 && q0 < pair_count; ) {
             const uint32_t rows = pair_count - q0 < pair_cap ? (uint32_t)(pair_count - q0) : pair_cap;
-            rc = ds4_mmq_q4_K_moe(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
+            rc = (mx_mmq ? ds4_mmq_mxfp4_moe : ds4_mmq_q4_K_moe)(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
                 (const int32_t *)selected->ptr + q0, (float *)down->ptr + q0 * out_dim,
                 (int)out_dim, (int)expert_mid_dim, (int)rows,
                 (int)resident_expert_count, 1, (cudaStream_t)0);
@@ -3273,8 +3283,8 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
             if (cuda_ok(cudaGetLastError(), "TP3 MMQ sum")) return 1;
             rc = -1;
         }
-        fprintf(stderr, "ds4: TP3 Q4_K MMQ routed MoE failed (rc=%d, layer=%u, rows=%u)\n",
-                rc, layer_index, n_tokens);
+        fprintf(stderr, "ds4: TP3 %s MMQ routed MoE failed (rc=%d, layer=%u, rows=%u)\n",
+                mx_mmq ? "MXFP4" : "Q4_K", rc, layer_index, n_tokens);
         return 0;
     }
     return routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
