@@ -27,6 +27,11 @@ CHECKPOINTS = {
         ("DeepSeek V4.1 Flash 1017", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"),
     "8108c1f477ea07125394e8be834696f6f9b13cfe":
         ("DeepSeek V4.1 Flash 1214", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"),
+    # Community fine-tune of 1214 (abliterated attention output); pair it
+    # with the 1214 vision encoder.
+    "fd9ada7b1790658c30f1b930e5bcff3ca2d0a409":
+        ("DeepSeek V4.1 Flash 1214 Uncensored",
+         "https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored"),
 }
 
 

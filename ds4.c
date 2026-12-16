@@ -74189,17 +74189,23 @@ static int ds4_engine_open_internal(ds4_engine **out,
             if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
                 ds4_str language = {0}, vision = {0};
                 /* Released checkpoints need their own encoder. A language GGUF
-                 * from any other revision (e.g. a locally modified model) keeps
-                 * the pre-pairing rule and accepts the original encoder. */
+                 * from any other revision (a fine-tune or locally modified
+                 * model) may use the encoder of any released checkpoint; the
+                 * user picks the one matching its base model. */
+                static const char *const released_revisions[] = {
+                    "df42c109f1defefcbfcedbe7d905718a12266e40", /* original */
+                    "1bae0e1088993b9b82de08f59de5be5a34e42170", /* 1017 */
+                    "8108c1f477ea07125394e8be834696f6f9b13cfe", /* 1214 */
+                };
                 const bool have_language = model_get_string(&e->model, "general.source.revision", &language);
-                const bool released = have_language &&
-                    (ds4_streq(language, "df42c109f1defefcbfcedbe7d905718a12266e40") ||
-                     ds4_streq(language, "1bae0e1088993b9b82de08f59de5be5a34e42170") ||
-                     ds4_streq(language, "8108c1f477ea07125394e8be834696f6f9b13cfe"));
-                if (!have_language ||
-                    !model_get_string(&e->vision_model, "general.source.revision", &vision) ||
-                    !(ds4_str_eq(language, vision) ||
-                      (!released && ds4_streq(vision, "df42c109f1defefcbfcedbe7d905718a12266e40")))) {
+                const bool have_vision = model_get_string(&e->vision_model, "general.source.revision", &vision);
+                bool language_released = false, vision_released = false;
+                for (size_t ri = 0; ri < sizeof(released_revisions) / sizeof(released_revisions[0]); ri++) {
+                    if (have_language && ds4_streq(language, released_revisions[ri])) language_released = true;
+                    if (have_vision && ds4_streq(vision, released_revisions[ri])) vision_released = true;
+                }
+                if (!have_language || !have_vision ||
+                    !(ds4_str_eq(language, vision) || (!language_released && vision_released))) {
                     ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
                 }
                 e->vision_start_token = e->vision_image_token = e->vision_end_token = 129264;
