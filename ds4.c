@@ -74270,10 +74270,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
             const bool q2 = l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
                 l->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
                 l->ffn_down_exps->type == DS4_TENSOR_Q2_K;
-            if ((!q4 && !q2) || DS4_N_EXPERT % 3u != 0u ||
+            const bool mxfp4 = l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 &&
+                l->ffn_up_exps->type == DS4_TENSOR_MXFP4 &&
+                l->ffn_down_exps->type == DS4_TENSOR_MXFP4;
+            if ((!q4 && !q2 && !mxfp4) || DS4_N_EXPERT % 3u != 0u ||
                 l->attn_output_a->type != DS4_TENSOR_Q8_0 ||
                 l->attn_output_b->type != DS4_TENSOR_Q8_0) {
-                fprintf(stderr, "ds4: --tensor-parallel3 requires Q4_K or IQ2_XXS/Q2_K experts and Q8_0 attention output weights (layer %u)\n", il);
+                fprintf(stderr, "ds4: --tensor-parallel3 requires Q4_K, IQ2_XXS/Q2_K or MXFP4 experts and Q8_0 attention output weights (layer %u)\n", il);
                 ds4_engine_close(e); *out = NULL; return 1;
             }
         }

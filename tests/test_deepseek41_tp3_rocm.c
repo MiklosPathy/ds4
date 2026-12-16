@@ -3,8 +3,8 @@
  * Attention output: the three rank partials over groups 0-2, 3-5 and 6-7
  * must reproduce the eight-group low projection bit for bit and the full
  * output projection within float reassociation error.
- * Routed Q4_K MoE: the three owned-expert partials must sum to the full
- * routed output across the decode, small-batch, tiled and atomic paths.
+ * Routed Q4_K and MXFP4 MoE: the three owned-expert partials must sum to the
+ * full routed output across the decode, small-batch, tiled and atomic paths.
  * Shared-expert owner: exactly the rank with the fewest selected routed
  * experts (ties from the layer's rank) computes the shared expert, with the
  * same bits for two and three ranks; the two-rank choice is unchanged. */
@@ -129,14 +129,26 @@ static void fill_q4k(unsigned char *p, size_t blocks) {
     }
 }
 
-static int moe(unsigned n) {
+/* MXFP4: one E8M0 scale byte and 16 bytes of E2M1 pairs per 32 values. */
+static void fill_mxfp4(unsigned char *p, size_t blocks) {
+    for (size_t b = 0; b < blocks; b++, p += 17) {
+        p[0] = (unsigned char)(118u + rng() % 4u);
+        for (unsigned j = 1; j < 17; j++) p[j] = (unsigned char)(rng() & 0xff);
+    }
+}
+
+static int moe(unsigned n, bool mx) {
     enum { E = 24, USED = 6, IN = 5120, MID = 2304, OUT = 5120 };
-    const uint64_t gate_row = IN / 256 * 144, down_row = MID / 256 * 144;
+    const unsigned type = mx ? 39u : 12u;
+    const char *name = mx ? "mxfp4" : "q4k";
+    const uint64_t gate_row = mx ? IN / 32 * 17 : IN / 256 * 144;
+    const uint64_t down_row = mx ? MID / 32 * 17 : MID / 256 * 144;
     const uint64_t gate_expert = gate_row * MID, down_expert = down_row * OUT;
     const size_t wb = (size_t)E * (2 * gate_expert + down_expert);
     unsigned char *model = NULL;
     CHECK(!posix_memalign((void **)&model, 4096, wb));
-    fill_q4k(model, wb / 144);
+    if (mx) fill_mxfp4(model, wb / 17);
+    else fill_q4k(model, wb / 144);
     const uint64_t gate_off = 0, up_off = E * gate_expert, down_off = 2 * E * gate_expert;
     const size_t pairs = (size_t)n * USED;
     int32_t *sel = malloc(pairs * 4);
@@ -165,18 +177,18 @@ static int moe(unsigned n) {
     CHECK(xt && out && gate && up && mid && down && st && wt);
     bool f16 = false;
     CHECK(ds4_gpu_routed_moe_batch_tensor(out, gate, up, mid, down, model, wb,
-        gate_off, up_off, down_off, 12, 12, gate_expert, gate_row, down_expert, down_row,
+        gate_off, up_off, down_off, type, type, gate_expert, gate_row, down_expert, down_row,
         IN, MID, OUT, st, wt, E, USED, 10.0f, xt, 0, n, &f16, true));
     CHECK(ds4_gpu_synchronize());
     CHECK(ds4_gpu_tensor_read(out, 0, full, (size_t)n * OUT * 4));
-    if (n >= 32) {
+    if (!mx && n >= 32) {
         /* Prefill uses MMQ (Q8_1 activations). One rank owning every expert
          * gives the same arithmetic as the three-rank partition. */
         float *all = malloc((size_t)n * OUT * 4);
         CHECK(all);
         CHECK(ds4_gpu_tensor_write(st, 0, sel, pairs * 4) && ds4_gpu_tensor_write(wt, 0, w, pairs * 4));
         CHECK(ds4_gpu_routed_moe_batch_owned_tensor(out, gate, up, mid, down, model, wb,
-            gate_off, up_off, down_off, 12, 12, gate_expert, gate_row, down_expert, down_row,
+            gate_off, up_off, down_off, type, type, gate_expert, gate_row, down_expert, down_row,
             IN, MID, OUT, st, wt, E, USED, 0, E, 10.0f, xt, 0, n, &f16));
         CHECK(ds4_gpu_synchronize());
         CHECK(ds4_gpu_tensor_read(out, 0, all, (size_t)n * OUT * 4));
@@ -190,14 +202,14 @@ static int moe(unsigned n) {
         /* The owned path rewrites ids and weights in place. */
         CHECK(ds4_gpu_tensor_write(st, 0, sel, pairs * 4) && ds4_gpu_tensor_write(wt, 0, w, pairs * 4));
         CHECK(ds4_gpu_routed_moe_batch_owned_tensor(out, gate, up, mid, down, model, wb,
-            gate_off, up_off, down_off, 12, 12, gate_expert, gate_row, down_expert, down_row,
+            gate_off, up_off, down_off, type, type, gate_expert, gate_row, down_expert, down_row,
             IN, MID, OUT, st, wt, E, USED, r * (E / 3), E / 3, 10.0f, xt, 0, n, &f16));
         CHECK(ds4_gpu_synchronize());
         CHECK(ds4_gpu_tensor_read(out, 0, part, (size_t)n * OUT * 4));
         for (size_t i = 0; i < (size_t)n * OUT; i++) sum[i] += part[i];
     }
     const double err = rel_error(sum, full, (size_t)n * OUT);
-    fprintf(stderr, "q4k moe rows=%u rel_err=%.3g\n", n, err);
+    fprintf(stderr, "%s moe rows=%u rel_err=%.3g\n", name, n, err);
     CHECK(err < 1e-5);
     ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(gate);
     ds4_gpu_tensor_free(up); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(down);
@@ -296,8 +308,12 @@ int main(void) {
         if (!attention(attn_rows[i])) return 1;
     const unsigned moe_rows[] = {1, 8, 64, 256};
     for (unsigned i = 0; i < sizeof(moe_rows) / sizeof(*moe_rows); i++)
-        if (!moe(moe_rows[i])) return 1;
+        if (!moe(moe_rows[i], false)) return 1;
+    /* MXFP4 also covers its four-row decode and five/six-row paths. */
+    const unsigned mxfp4_rows[] = {1, 4, 6, 8, 64, 256};
+    for (unsigned i = 0; i < sizeof(mxfp4_rows) / sizeof(*mxfp4_rows); i++)
+        if (!moe(mxfp4_rows[i], true)) return 1;
     if (!shared_owner()) return 1;
-    puts("V4.1 three-rank attention groups, owned Q4_K MoE and shared owner PASS");
+    puts("V4.1 three-rank attention groups, owned Q4_K/MXFP4 MoE and shared owner PASS");
     return 0;
 }
