@@ -51,16 +51,19 @@ V4.1 Flash text and vision inference work on Metal and ROCm on Strix Halo (`gfx1
 | --- | ---: | ---: |
 | `ds41f-q2` | 341 GiB | 152 GiB |
 | `ds41f-q4` | 483 GiB | 294 GiB |
+| `ds41f-mxfp4` | 467 GiB | 278 GiB |
 
-Both use imatrix-calibrated routed experts and include 189 GiB of Engram
-tables. Engram rows are read directly from the file as needed in every mode,
-never loaded as a resident table. Keep the GGUF on a fast local SSD.
+Q2 and Q4 use imatrix-calibrated routed experts; MXFP4 uses OCP MXFP4 routed
+experts with higher-precision attention, shared experts and output weights.
+All include 189 GiB of Engram tables. Engram rows are read directly from the
+file as needed in every mode, never loaded as a resident table. Keep the GGUF
+on a fast local SSD.
 
 On one 128 GB Mac, use SSD streaming. Leave the expert cache budget automatic:
 
 ```sh
 ./download_model.sh ds41f-q2
-./ds4 -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -83,6 +86,22 @@ The download comes in two parts; the script joins and verifies them automaticall
 Allow another 37 GiB of free disk space while joining. Rerun the command to resume an
 interrupted download or join.
 
+Use the same script for MXFP4.
+
+```sh
+./download_model.sh ds41f-mxfp4
+```
+
+The target downloads all nine standard GGUF shards, verifies each size and
+SHA-256, and merges them into `gguf/DeepSeek-V4.1-Flash-1214-MXFP4-experts.gguf`.
+DwarfStar's V4.1 loader needs this single file with page-aligned Engram tables;
+the script restores the original 16 KiB alignment and verifies the original
+whole-file checksum before updating `ds4flash.gguf`. The shard files are kept,
+so allow about **935 GiB** for shards plus the merged output. Free space is
+checked before downloading. Rerun the same command to resume downloads or an
+interrupted merge; existing files and the previous default model are preserved
+if verification fails. Q2 and MXFP4 use the 1214 checkpoint. Q4 is unchanged.
+
 Large SSD prefills process layers in wide batches. Metal overlaps computation
 with the next layer's reads; CUDA stages experts into its bounded device cache.
 Short appends keep using the expert cache.
@@ -98,12 +117,22 @@ continuation test, with unchanged overall top-token agreement. See the
 [QA results](../QA_BEFORE_RELEASES.md#17-deepseek-v41-flash) for details
 and remaining differences.
 
-For images, download the matching encoder and add it to the same command:
+For images, pick the encoder by the date in the language GGUF's
+filename. Q2 and MXFP4 from the same release use the same 0.90 GiB encoder.
+If you already have the language GGUF, you only need to download the encoder.
+
+| Language GGUF | Download command | File to pass with `--vision` |
+| --- | --- | --- |
+| 1214 Q2 or MXFP4 | `./download_model.sh ds41f-vision` | `gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf` |
+| 1017 Q2 or MXFP4 | `./download_model.sh ds41f-vision-1017` | `gguf/DeepSeek-V4.1-Flash-1017-Vision.gguf` |
+| Original release, including Q4 | `./download_model.sh ds41f-vision-original` | `gguf/DeepSeek-V4.1-Flash-Vision.gguf` |
+
+For example, with the current Q2 download, run
 
 ```sh
 ./download_model.sh ds41f-vision
-./ds4-agent -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
-  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-Vision.gguf
+./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
+  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
 ```
 
 On Metal, vision works with SSD streaming, full residency and two-Mac TP. ROCm vision is qualified with resident expert weights, SSD streaming and two-machine TCP/RoCE. Pass the encoder on both TP ranks.
