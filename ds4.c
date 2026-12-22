@@ -44031,10 +44031,53 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                               int total, ds4_session_cancel_fn cancel, void *cancel_ud,
                               bool encoder_only, bool resume_encoder) {
     const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, total_count);
-    const bool wide = total_count > encoder_chunk;
+    const bool bounded_replay = ds41_decoder_bounded_replay_enabled(g, total_count);
+    /* Below 8192 rows the decoder suffix is pruned inside the plain 2048-row
+     * schedule (after upstream 565db43/788cb74): decoder layer il only needs
+     * the last 128 + (39 - il) * 127 rows. Every TP rank derives the same cut
+     * from the sweep shape, so the skipped rows need no exchange. The last
+     * 128 rows are always kept, which also covers drafter captures.
+     * DS4_METAL_DISABLE_V41_SUFFIX_ALL=1 restores the full short sweep. */
+    static int suffix_all_off = -1;
+    if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+    const bool suffix_all = !suffix_all_off && !bounded_replay && !encoder_only && !resume_encoder &&
+        !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
+        !g->quality && !g->streaming && !g->image_count && total_count <= g->carry_cap &&
+        total_count >= (g->tp_world >= 2 ? 1024u : 512u) && total_count < 8192u &&
+        DS4_N_LAYER <= 64u;
+    const bool wide = total_count > encoder_chunk || suffix_all;
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
         return false;
+    /* First kept decoder row per layer. Computed from layer 39 down so each
+     * layer starts at least 127 rows below the next one: its 127 warm rows
+     * must come from rows the previous layer actually produced. Cuts start on
+     * a 128-row sequence boundary (compressor blocks) and keep 256+ rows in
+     * the cut chunk, where the batched router and expert kernels stay. */
+    uint32_t suffix_first[64] = {0};
+    if (suffix_all) {
+        const uint32_t chunk = encoder_chunk > 2048u ? 2048u : encoder_chunk;
+        const uint32_t initial = g->pos;
+        uint32_t limit = total_count;
+        for (uint32_t il = DS4_N_LAYER; il-- > 20u;) {
+            const uint32_t needed = DS41_DRAFT_WINDOW + (DS4_N_LAYER - 1u - il) * 127u;
+            uint32_t first = needed < total_count ? total_count - needed : 0u;
+            if (il + 1u < DS4_N_LAYER) {
+                const uint32_t below = limit > 127u ? limit - 127u : 0u;
+                if (first > below) first = below;
+            }
+            if (first) {
+                /* Both adjustments only lower the cut within its chunk. */
+                const uint32_t cs = first - first % chunk;
+                const uint32_t ce = total_count - cs < chunk ? total_count : cs + chunk;
+                if (ce - first < 256u) first = ce - cs > 256u ? ce - 256u : cs;
+                const uint32_t over = (initial + first) % 128u;
+                first = first - cs >= over ? first - over : cs;
+            }
+            suffix_first[il] = first;
+            limit = first;
+        }
+    }
     const bool profile = getenv("DS4_METAL_GRAPH_PREFILL_PROFILE") != NULL;
     const bool stage_profile = getenv("DS4_METAL_V41_STAGE_PROFILE") != NULL;
     const bool batch_moe = !getenv("DS4_METAL_DISABLE_V41_BATCH_MOE");
@@ -44042,8 +44085,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     const bool batch_core = batch_attention && !getenv("DS4_METAL_DISABLE_V41_BATCH_CORE");
     const bool batch_hc = batch_attention && batch_moe &&
         !getenv("DS4_METAL_DISABLE_V41_BATCH_HC");
-    const bool bounded_replay = ds41_decoder_bounded_replay_enabled(g, total_count);
-    const bool decoder_suffix = !bounded_replay && wide && total_count >= 8192u &&
+    const bool decoder_suffix = !suffix_all && !bounded_replay && wide && total_count >= 8192u &&
         !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX");
     if ((encoder_only || resume_encoder) && !decoder_suffix && !bounded_replay) return false;
 #ifdef DS4_ROCM_BUILD
@@ -44160,13 +44202,25 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             first = total_count - needed;
             if (ok) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 first - 127u, 127u, false, batch_hc, batch_attention, cancel, cancel_ud);
+        } else if (ok && suffix_all && il >= 20u) {
+            if (il == 20u)
+                ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
+                    0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
+            first = suffix_first[il];
+            /* rows before the sweep are already in the window ring */
+            const uint32_t warm = first < 127u ? first : 127u;
+            if (ok && first) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
+                first - warm, warm, false, batch_hc, batch_attention, cancel, cancel_ud);
         }
         /* Keep the decoder suffix's established matrix partitions; unlike
          * the encoder, its shrinking tail is not aligned to large tiles. */
         const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
-        for (uint32_t off = first; ok && off < total_count; off += chunk) {
+        /* A pruned short sweep resumes on the plain schedule's chunk grid. */
+        for (uint32_t off = first; ok && off < total_count;
+             off += suffix_all ? chunk - off % chunk : chunk) {
             if (cancel && cancel(cancel_ud)) { ok = false; break; }
-            const uint32_t count = total_count - off < chunk ? total_count - off : chunk;
+            const uint32_t span = suffix_all ? chunk - off % chunk : chunk;
+            const uint32_t count = total_count - off < span ? total_count - off : span;
             const uint32_t start = initial_start + off;
             g->pos = start;
             ds41_prefill_row active = {0};
