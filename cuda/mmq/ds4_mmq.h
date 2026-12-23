@@ -265,6 +265,10 @@ int ds4_mmq_q4_K_moe(
     int             n_expert_used,
     cudaStream_t    stream);
 
+int ds4_mmq_mxfp4_moe_bounded(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int ncols_bound,
+        cudaStream_t stream);
 int ds4_mmq_mxfp4_moe(
     const void    * W,
     const float   * X_f32,

@@ -34,6 +34,23 @@ DS4_MMQ_COMPACT_HD inline uint32_t prefix(const int32_t *bounds, uint32_t *out) 
     }
     return 0;
 }
+// Generic owned-expert variant: n_experts <= experts and up to routes
+// routed rows. Skipped foreign routes sort ahead of expert 0, so bounds[0]
+// may be above zero. The list layout and capacity are unchanged:
+// ceil(routes/tile) + n - 1 <= capacity.
+DS4_MMQ_COMPACT_HD inline uint32_t prefix_n(const int32_t *bounds, uint32_t n, uint32_t *out) {
+    out[0] = 0;
+    if (n == 0 || n > experts || bounds[0] < 0 ||
+        bounds[n] < bounds[0] || bounds[n] > (int32_t)routes) return 1;
+    for (uint32_t e = 0; e < n; e++) {
+        const int32_t lo = bounds[e], hi = bounds[e + 1];
+        if (lo < bounds[0] || hi < lo || hi > bounds[n]) return 2;
+        const uint32_t c = ((uint32_t)(hi - lo) + tile - 1) / tile;
+        out[e + 1] = out[e] + c;
+        if (out[e + 1] > capacity) return 3;
+    }
+    return 0;
+}
 }
 #undef DS4_MMQ_COMPACT_HD
 
@@ -4346,7 +4363,9 @@ static __global__ void ds4_mmq_compact_mul_mat_q(
         const float * __restrict__ epilogue_gate, const float * __restrict__ epilogue_weights,
         float * __restrict__ epilogue_mid, half * __restrict__ epilogue_mid_h,
         const float epilogue_clamp) {
-    static_assert(type==GGML_TYPE_IQ2_XXS && mmq_x==64,"gfx1151 compact tile");
+    static_assert((type==GGML_TYPE_IQ2_XXS || type==GGML_TYPE_MXFP4) && mmq_x==64,"gfx1151 compact tile");
+    /* A rejected MXFP4 list would silently skip every tile: fail loudly. */
+    if (type == GGML_TYPE_MXFP4 && compact->status) __builtin_trap();
     if (compact->status || blockIdx.y >= compact->count) return;
     const ds4_mmq_compact::Entry compact_entry=compact->entries[blockIdx.y];
 
@@ -4518,6 +4537,23 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             GGML_ASSERT(cc == GGML_CUDA_CC_OFFSET_AMD+0x1151 && mmq_y==64 &&
                         args.nrows_x==2304 && args.ncols_x==5120 && args.ncols_max==2048 &&
                         args.nchannels_x==384 && args.nchannels_y==384 && args.nsamples_y==1 &&
+                        args.ids_dst && args.expert_bounds && !args.use_stream_k && !args.x_soa);
+            CUDA_SET_SHARED_MEMORY_LIMIT((ds4_mmq_compact_mul_mat_q<type,64,false>), nbytes_shared);
+            ds4_mmq_compact_mul_mat_q<type,64,false><<<dim3(nty,ds4_mmq_compact::capacity,1),block_dims,nbytes_shared,stream>>>
+                (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr,
+                 blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+                 sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+                 ntx_fd, args.x_soa, args.soa_blocks, args.compact_list,
+                 args.epilogue_gate, args.epilogue_weights, args.epilogue_mid,
+                 args.epilogue_mid_h, args.epilogue_clamp);
+        } else if constexpr (type == GGML_TYPE_MXFP4 && mmq_x == 64) {
+            /* TP3 owned experts: the list carries every (expert, column tile)
+             * with work; each tile runs the conventional tile body. */
+            GGML_ASSERT(cc == GGML_CUDA_CC_OFFSET_AMD+0x1151 && mmq_y==64 &&
+                        args.nrows_x % mmq_y == 0 && args.nchannels_x == args.nchannels_y &&
+                        args.nchannels_y <= (int64_t)ds4_mmq_compact::experts && args.nsamples_y==1 &&
+                        args.ncols_dst <= (int64_t)ds4_mmq_compact::routes &&
                         args.ids_dst && args.expert_bounds && !args.use_stream_k && !args.x_soa);
             CUDA_SET_SHARED_MEMORY_LIMIT((ds4_mmq_compact_mul_mat_q<type,64,false>), nbytes_shared);
             ds4_mmq_compact_mul_mat_q<type,64,false><<<dim3(nty,ds4_mmq_compact::capacity,1),block_dims,nbytes_shared,stream>>>

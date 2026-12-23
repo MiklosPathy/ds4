@@ -3278,10 +3278,19 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
         }
         for (uint64_t q0 = 0; rc == 0 && q0 < pair_count; ) {
             const uint32_t rows = pair_count - q0 < pair_cap ? (uint32_t)(pair_count - q0) : pair_cap;
-            rc = (mx_mmq ? ds4_mmq_mxfp4_moe : ds4_mmq_q4_K_moe)(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
-                (const int32_t *)selected->ptr + q0, (float *)down->ptr + q0 * out_dim,
-                (int)out_dim, (int)expert_mid_dim, (int)rows,
-                (int)resident_expert_count, 1, (cudaStream_t)0);
+            /* A slice of rows routed pairs spans at most ceil(rows/n)+1
+             * tokens, and a token selects an expert at most once. */
+            const uint32_t per_expert = rows / n_expert + 2u;
+            rc = mx_mmq ?
+                ds4_mmq_mxfp4_moe_bounded(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
+                    (const int32_t *)selected->ptr + q0, (float *)down->ptr + q0 * out_dim,
+                    (int)out_dim, (int)expert_mid_dim, (int)rows,
+                    (int)resident_expert_count, (int)(per_expert < rows ? per_expert : rows),
+                    (cudaStream_t)0) :
+                ds4_mmq_q4_K_moe(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
+                    (const int32_t *)selected->ptr + q0, (float *)down->ptr + q0 * out_dim,
+                    (int)out_dim, (int)expert_mid_dim, (int)rows,
+                    (int)resident_expert_count, 1, (cudaStream_t)0);
             q0 += rows;
         }
         if (rc == 0) {

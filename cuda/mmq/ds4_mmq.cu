@@ -47,9 +47,30 @@ static __global__ void ds4_mmq_compact_produce(const int32_t *bounds, ds4_mmq_co
             out->entries[i] = {e, i - offsets[e]};
 }
 
+// Owned-expert variant of the producer above for n <= 384 experts.
+static __global__ void ds4_mmq_compact_produce_n(const int32_t *bounds, uint32_t n,
+                                                 ds4_mmq_compact::List *out) {
+    __shared__ uint32_t offsets[ds4_mmq_compact::experts + 1];
+    __shared__ uint32_t status;
+    const uint32_t t = threadIdx.x;
+    for (uint32_t i = t; i < ds4_mmq_compact::capacity; i += blockDim.x)
+        out->entries[i] = {UINT32_MAX, UINT32_MAX};
+    if (t == 0) {
+        status = ds4_mmq_compact::prefix_n(bounds, n, offsets);
+        out->status = status;
+        out->count = status ? 0 : offsets[n];
+    }
+    __syncthreads();
+    if (status) return;
+    for (uint32_t e = t; e < n; e += blockDim.x)
+        for (uint32_t i = offsets[e]; i < offsets[e + 1]; i++)
+            out->entries[i] = {e, i - offsets[e]};
+}
+
 #endif
 
 #include <cstdio>
+
 #include <cstdlib>
 #include <cstring>
 #include <cstring>
@@ -1477,7 +1498,11 @@ int ds4_mmq_moe_impl(
         /* ds4 (P3): false skips the whole-buffer nonfinite pass; only valid
          * when every consumer sanitizes at read (the routed-MoE swiglu/sum
          * kernels do). */
-        bool            sanitize_out = true) {
+        bool            sanitize_out = true,
+        /* ds4: optional per-expert column bound (0 = gathered rows) and
+         * the gfx1151 compact expert-tile launch for MXFP4. */
+        int64_t         ncols_bound = 0,
+        bool            allow_compact = false) {
 
     if (!W || !X_f32 || !ids || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -1664,7 +1689,7 @@ int ds4_mmq_moe_impl(
         }
     }
 
-    const mmq_args args = {
+    mmq_args args = {
         /*x=*/(const char *)W,
         /*type_x=*/type,
         /*y=*/(const int *)src1_q8_1.get(),
@@ -1688,10 +1713,27 @@ int ds4_mmq_moe_impl(
         /*stride_sample_y=*/s13_mmq,
         /*stride_sample_dst=*/0,
         /*use_stream_k=*/use_stream_k,
-        /*ncols_max=*/ne_get_rows,
+        /*ncols_max=*/ncols_bound > 0 && ncols_bound < ne_get_rows ? ncols_bound : ne_get_rows,
         /*x_soa=*/x_soa,
         /*soa_blocks=*/soa_blocks,
     };
+#if defined(GGML_USE_HIP)
+    ggml_cuda_pool_alloc<ds4_mmq_compact::List> compact_alloc;
+    if (allow_compact && type == GGML_TYPE_MXFP4 && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+        n_experts <= (int)ds4_mmq_compact::experts &&
+        ne_get_rows <= (int64_t)ds4_mmq_compact::routes && M % 64 == 0 &&
+        !x_soa && !use_stream_k &&
+        get_mmq_y_host(cc) == 64 && get_mmq_x_max_host(cc) == 64 &&
+        ggml_cuda_info().devices[dev].warp_size == 32 && mmq_get_nwarps_host(cc,32) == 4 &&
+        ds4_mmq_gfx1151_flag("DS4_ROCM_MMQ_MXFP4_COMPACT", cc)) {
+        args.compact_list = compact_alloc.alloc(ctx->pool(),1);
+        ds4_mmq_compact_produce_n<<<1,128,0,stream>>>(expert_bounds.get(),(uint32_t)n_experts,
+            const_cast<ds4_mmq_compact::List *>(args.compact_list));
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return -102;
+        args.ncols_max = (args.ncols_max + 63) / 64 * 64;
+    }
+#endif
 
     mul_mat_q_case<type>(*ctx, args, stream);
 
@@ -2026,7 +2068,13 @@ int ds4_mmq_moe_pair_impl(
     const bool tight_iq2_ncols =
         type == GGML_TYPE_IQ2_XXS &&
         ds4_mmq_gfx1151_flag("DS4_ROCM_MMQ_TIGHT_NCOLS", cc);
-    const int64_t routed_ncols_max = (fused_down || tight_iq2_ncols)
+    /* The MXFP4 pair is only reached with routed top-k ids (TP3 owned
+     * prefill), so the same per-expert bound holds.
+     * DS4_ROCM_MMQ_MXFP4_TIGHT_NCOLS=0 restores the gathered-row bound. */
+    const bool tight_mxfp4_ncols =
+        type == GGML_TYPE_MXFP4 &&
+        ds4_mmq_gfx1151_flag("DS4_ROCM_MMQ_MXFP4_TIGHT_NCOLS", cc);
+    int64_t routed_ncols_max = (fused_down || tight_iq2_ncols || tight_mxfp4_ncols)
         ? (int64_t)n_tokens
         : ne_get_rows;
 
@@ -2043,6 +2091,25 @@ int ds4_mmq_moe_pair_impl(
         ds4_mmq_compact_produce<<<1,128,0,stream>>>(expert_bounds,compact_list);
         err = cudaGetLastError();
         if (err != cudaSuccess) return -102;
+    }
+    /* MXFP4 owned experts: launch only tiles with work. DS4_ROCM_MMQ_MXFP4_COMPACT=0
+     * keeps the rectangular grid. */
+    const bool compact_mxfp4 =
+        type == GGML_TYPE_MXFP4 && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+        n_experts <= (int)ds4_mmq_compact::experts &&
+        ne_get_rows <= (int64_t)ds4_mmq_compact::routes && M % 64 == 0 &&
+        !direct_gateup_q8 && !fused_down && !xa_soa && !xb_soa && !use_stream_k &&
+        get_mmq_y_host(cc) == 64 && get_mmq_x_max_host(cc) == 64 &&
+        ggml_cuda_info().devices[dev].warp_size == 32 && mmq_get_nwarps_host(cc,32) == 4 &&
+        ds4_mmq_gfx1151_flag("DS4_ROCM_MMQ_MXFP4_COMPACT", cc);
+    if (compact_mxfp4) {
+        compact_list = compact_alloc.alloc(ctx->pool(),1);
+        ds4_mmq_compact_produce_n<<<1,128,0,stream>>>(expert_bounds,(uint32_t)n_experts,compact_list);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return -102;
+        /* The compact launch ignores ncols_max; a multiple of 64 makes the
+         * host tile picker select the 64-column kernel it requires. */
+        routed_ncols_max = (routed_ncols_max + 63) / 64 * 64;
     }
 
 #endif
@@ -2532,6 +2599,20 @@ extern "C" int ds4_mmq_mxfp4_moe(
         cudaStream_t stream) {
     return ds4_mmq_moe_impl<GGML_TYPE_MXFP4>("ds4_mmq_mxfp4_moe", W, X, ids, out, M, K,
                                              n_tokens, n_experts, n_expert_used, stream);
+}
+
+/* TP3 owned down projection: ids are routed pairs (n_expert_used 1), so
+ * the caller passes the per-expert bound (distinct tokens in the slice). */
+extern "C" int ds4_mmq_mxfp4_moe_bounded(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int ncols_bound,
+        cudaStream_t stream) {
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    const bool tight = ds4_mmq_gfx1151_flag("DS4_ROCM_MMQ_MXFP4_TIGHT_NCOLS", cc);
+    return ds4_mmq_moe_impl<GGML_TYPE_MXFP4>("ds4_mmq_mxfp4_moe_bounded", W, X, ids, out, M, K,
+                                             n_tokens, n_experts, 1, stream, NULL, 0, true,
+                                             tight ? ncols_bound : 0, true);
 }
 
 extern "C" int ds4_mmq_iq2_xxs_moe_pair(
