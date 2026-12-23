@@ -3267,7 +3267,15 @@ extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
                 (int)resident_expert_count, (int)n_expert, clamp, (cudaStream_t)0);
             t0 += rows;
         }
-        const uint32_t pair_cap = cap;
+        /* The down MMQ takes routed pairs, not tokens: one call per forward
+         * tile (cap rows x n_expert pairs, within the MMQ pair maps) instead
+         * of n_expert calls whose per-expert columns would fill an eighth of
+         * each tile. DS4_ROCM_TP3_MMQ_DOWN_PAIRS overrides the pair tile. */
+        uint32_t pair_cap = cap * n_expert;
+        if (const char *pe = getenv("DS4_ROCM_TP3_MMQ_DOWN_PAIRS")) {
+            const long v = strtol(pe, NULL, 10);
+            if (v >= 256 && v <= (long)(cap * n_expert)) pair_cap = (uint32_t)v;
+        }
         for (uint64_t q0 = 0; rc == 0 && q0 < pair_count; ) {
             const uint32_t rows = pair_count - q0 < pair_cap ? (uint32_t)(pair_count - q0) : pair_cap;
             rc = (mx_mmq ? ds4_mmq_mxfp4_moe : ds4_mmq_q4_K_moe)(dw, (const float *)mid->ptr + q0 * expert_mid_dim,
