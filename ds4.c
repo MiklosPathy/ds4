@@ -42415,7 +42415,8 @@ static bool ds41_hc_mix_batch(
     const ds4_gpu_tensor *input = ffn ? b->after_attn : b->residual;
 #ifdef DS4_ROCM_BUILD
     bool projected;
-    if (fn->type == DS4_TENSOR_F16 && fn->dim[0] == 20480u && fn->dim[1] == 24u && count == 2048u) {
+    if (fn->type == DS4_TENSOR_F16 && fn->dim[0] == 20480u && fn->dim[1] == 24u &&
+        count >= 256u && count <= 2048u) {
         /* Preserve the existing RMS input and feed F32 mix directly to Sinkhorn. */
         if (!ds4_gpu_rms_norm_plain_rows_tensor(b->flat_norm, input,
                 DS4_N_HC * DS4_N_EMBD, count, DS4_RMS_EPS)) return false;

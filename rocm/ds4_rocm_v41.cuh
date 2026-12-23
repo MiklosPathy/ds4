@@ -923,12 +923,20 @@ extern "C" int ds4_gpu_dsv41_hc_project(ds4_gpu_dsv41_hc_plan **plan,
         ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
         uint64_t weight_offset, uint32_t rows, const ds4_gpu_tensor *input,
         ds4_gpu_tensor *full_heads_scratch) {
-    if (rows != 2048u || !ds4_rocm_is_gfx1151() ||
-        g_quality_mode || cuda_runtime_config()->graph_dump || !g_rocblas_ready ||
-        g_rocblas_f16_solution_set != DS4_ROCBLAS_F16_SOLUTIONS_5_6_8D1AE90E) return 0;
+    /* A plain rocblas_sgemm with atomics off: no fixed solution index, so it
+     * does not depend on the rocBLAS build (ROCm 10.1 ships 5.7). Every rank
+     * runs the same library on the same part, so the replicated state stays
+     * identical. DS4_ROCM_V41_HC_SGEMM=0 keeps the ordered F16 kernel. */
+    static int hc_sgemm_off = -1;
+    if (hc_sgemm_off < 0) {
+        const char *env = getenv("DS4_ROCM_V41_HC_SGEMM");
+        hc_sgemm_off = env && !strcmp(env, "0");
+    }
+    if (rows < 256u || rows > 2048u || hc_sgemm_off || !ds4_rocm_is_gfx1151() ||
+        g_quality_mode || cuda_runtime_config()->graph_dump || !g_rocblas_ready) return 0;
     const uint64_t weight_bytes = UINT64_C(20480) * 24u * 2u;
-    const uint64_t in_bytes = UINT64_C(20480) * 2048u * 4u;
-    const uint64_t out_bytes = UINT64_C(24) * 2048u * 4u;
+    const uint64_t in_bytes = UINT64_C(20480) * rows * 4u;
+    const uint64_t out_bytes = UINT64_C(24) * rows * 4u;
     if (!plan || !model_map || !cuda_model_range_fits(model_size, weight_offset, weight_bytes) ||
         !cuda_tensor_has_bytes(input, in_bytes) || !cuda_tensor_has_bytes(out, out_bytes)) return -1;
     if (!cuda_tensor_has_bytes(full_heads_scratch, v41_hc_scratch_bytes)) return 0;
@@ -941,7 +949,7 @@ extern "C" int ds4_gpu_dsv41_hc_project(ds4_gpu_dsv41_hc_plan **plan,
         !v41_hc_disjoint(weight, weight_bytes, out->ptr, out_bytes) ||
         !v41_hc_disjoint(weight, weight_bytes, input->ptr, in_bytes) ||
         !v41_hc_disjoint(weight, weight_bytes, full_heads_scratch->ptr, v41_hc_scratch_bytes)) return -1;
-    return v41_hc_plan_run(plan, (float *)out->ptr, weight, (const float *)input->ptr, full_heads_scratch->ptr);
+    return v41_hc_plan_run(plan, (float *)out->ptr, weight, (const float *)input->ptr, full_heads_scratch->ptr, rows);
 }
 
 /* Default Engram lane l consumes l+32*i, i=0..191, then the existing
@@ -1007,13 +1015,24 @@ __global__ static void v41_engram_pack_checked_kernel(__half *out,
  * The existing plan cache owns descriptor cleanup across model changes. */
 static cuda_hipblaslt_gemm_plan *v41_engram_lt_plan(uint32_t rows) {
     if (!g_hipblaslt_ready) return NULL;
+    /* DS4_ROCM_V41_ENGRAM_LT=0 keeps the F32-input Engram kernels. */
+    static int lt_off = -1;
+    if (lt_off < 0) {
+        const char *env = getenv("DS4_ROCM_V41_ENGRAM_LT");
+        lt_off = env && !strcmp(env, "0");
+    }
+    if (lt_off) return NULL;
     int version = 0;
     char revision[128] = {0};
     if (hipblasLtGetVersion(g_hipblaslt, &version) != HIPBLAS_STATUS_SUCCESS ||
-        hipblasLtGetGitRevision(g_hipblaslt, revision) != HIPBLAS_STATUS_SUCCESS ||
-        version != 100401 || strcmp(revision, "8d1ae90e") != 0) return NULL;
+        hipblasLtGetGitRevision(g_hipblaslt, revision) != HIPBLAS_STATUS_SUCCESS) return NULL;
+    /* Solution 2539 was chosen on hipBLASLt 100401/8d1ae90e. Other builds
+     * (ROCm 10.1) number their solutions differently: take hipBLASLt's own
+     * workspace-free heuristic for the shape instead. It is deterministic on
+     * a given build and part, so every TP rank picks the same algorithm. */
+    const bool pinned = version == 100401 && strcmp(revision, "8d1ae90e") == 0;
     return hipblaslt_gemm_plan_get(25600u, rows, 6144u,
-        "V4.1 Engram F16/F32", HIP_R_32F, 2539);
+        "V4.1 Engram F16/F32", HIP_R_32F, pinned ? 2539 : -1);
 }
 
 /* Tiny HC projection: prefetch aligned pairs without changing the scalar
