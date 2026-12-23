@@ -42831,6 +42831,17 @@ static bool ds41_route_batch(ds41_gpu_graph *g, const ds4_model *m,
 }
 
 #ifdef DS4_ROCM_BUILD
+/* TP3 prefill replicates the shared expert on every rank. Set
+ * DS4_TP3_MOE_OVERLAP=0 on all ranks to keep it ahead of the routed gate. */
+static bool ds41_tp3_moe_overlap(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DS4_TP3_MOE_OVERLAP");
+        mode = !(e && e[0] == '0');
+    }
+    return mode != 0;
+}
+
 /* The CED encoder already replicates shared experts. Only defer that work;
  * keep the routed rank0+rank1 reduction and final routed+shared addition. */
 static bool ds41_moe_batch_overlap(ds41_gpu_graph *g, const ds4_model *m,
@@ -42840,8 +42851,21 @@ static bool ds41_moe_batch_overlap(ds41_gpu_graph *g, const ds4_model *m,
     ds4_gpu_tensor *peer = b->q;
     const uint64_t bytes = (uint64_t)count * DS4_N_EMBD * sizeof(float);
     if (!ds41_matmul_batch(b->route_logits, m, l->ffn_gate_inp, b->norm, count, false) ||
-        !ds41_route_batch(g, m, l, count) ||
-        !ds4_gpu_dsv41_routed_moe_typed_tp_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
+        !ds41_route_batch(g, m, l, count)) return false;
+    if (g->tp_world == 3u) {
+        /* Same owned-expert call as ds41_moe_batch; only the shared expert
+         * moves behind the routed gate's transfer. */
+        const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
+        const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
+        bool mid_f16 = false;
+        if (!ds4_gpu_routed_moe_batch_owned_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
+                m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+                l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
+                gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
+                DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
+                DS4_N_EXPERT, DS4_N_EXPERT_USED, g->tp_rank * (DS4_N_EXPERT / 3u),
+                DS4_N_EXPERT / 3u, DS4_SWIGLU_CLAMP_EXP, b->norm, il, count, &mid_f16)) return false;
+    } else if (!ds4_gpu_dsv41_routed_moe_typed_tp_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
             m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, b->selected, b->route_weights,
             b->norm, count, g->tp_rank, l->ffn_gate_exps->type, l->ffn_down_exps->type, !g->draft && !g->dspark, false)) return false;
@@ -42859,8 +42883,10 @@ static bool ds41_moe_batch_overlap(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16) &&
         ds41_matmul_batch(b->shared, m, l->ffn_down_shexp, b->shared_mid, count, true) &&
         ds4_gpu_tp_big_gate_join(il, count, peer, bytes) &&
-        ds4_gpu_tp_add_tensor(b->routed, g->tp_rank ? peer : b->routed,
-            g->tp_rank ? b->routed : peer, count * DS4_N_EMBD);
+        (g->tp_world == 3u ?
+            ds4_gpu_tp_add_tensor(b->routed, peer, NULL, count * DS4_N_EMBD) :
+            ds4_gpu_tp_add_tensor(b->routed, g->tp_rank ? peer : b->routed,
+                g->tp_rank ? b->routed : peer, count * DS4_N_EMBD));
     if (!ok) ds4_gpu_tp_big_gate_abort();
     return ok;
 }
@@ -44425,8 +44451,9 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             }
             if (ok && batch_moe) {
 #ifdef DS4_ROCM_BUILD
-                if (il < 20u && g->tp_world == 2u && count >= 32u && count <= 2048u &&
-                    ds4_gpu_tp_big_gate_overlap_supported())
+                if (((il < 20u && g->tp_world == 2u && count <= 2048u) ||
+                     (g->tp_world == 3u && ds41_tp3_moe_overlap())) &&
+                    count >= 32u && ds4_gpu_tp_big_gate_overlap_supported())
                     ok = ds41_moe_batch_overlap(g, m, &w->layer[il], il, count);
                 else
 #endif

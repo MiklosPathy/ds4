@@ -3158,14 +3158,17 @@ static int tp3_create(ds4_tp *tp, const ds4_tp_identity *id, char *err, size_t e
                            tp3_worker_create(tp, id, err, errlen);
 }
 
-/* Send hdr+payload to both peers and receive both peers' hdr+payload. */
-static int tp3_exchange(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
-                        size_t hdr_bytes, const void *out, uint64_t bytes,
-                        uint64_t timeout_ms) {
+/* Send hdr + src[i] to peer i and receive peer i's hdr + payload into dst[i],
+ * for both peers at once (i indexes the two peers in rank order). */
+static int tp3_exchange_v(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
+                          size_t hdr_bytes, const void *const src_payload[2],
+                          const uint64_t sbytes[2], void *const dst_payload[2],
+                          const uint64_t rbytes[2], uint64_t timeout_ms) {
     int peers[2], n = 0;
     for (int r = 0; r < 3; r++) if (r != tp->rank) peers[n++] = r;
     uint64_t sent[2] = {0, 0}, recvd[2] = {0, 0};
-    const uint64_t total = hdr_bytes + bytes;
+    const uint64_t stotal[2] = {hdr_bytes + sbytes[0], hdr_bytes + sbytes[1]};
+    const uint64_t rtotal[2] = {hdr_bytes + rbytes[0], hdr_bytes + rbytes[1]};
     const double deadline_step = (double)timeout_ms / 1000.0;
     double deadline = tp_now_sec() + deadline_step;
     for (;;) {
@@ -3173,24 +3176,24 @@ static int tp3_exchange(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
         for (int i = 0; i < 2; i++) {
             const int fd = tp->peer_fds[peers[i]];
             char *rx_hdr = (char *)peer_hdr_buf + (size_t)i * hdr_bytes;
-            if (sent[i] < total) {
+            if (sent[i] < stotal[i]) {
                 done = false;
                 const bool in_hdr = sent[i] < hdr_bytes;
                 const char *src = in_hdr ? (const char *)hdr + sent[i] :
-                    (const char *)out + (sent[i] - hdr_bytes);
-                uint64_t want = in_hdr ? hdr_bytes - sent[i] : total - sent[i];
+                    (const char *)src_payload[i] + (sent[i] - hdr_bytes);
+                uint64_t want = in_hdr ? hdr_bytes - sent[i] : stotal[i] - sent[i];
                 if (want > 2097152u) want = 2097152u;
                 ssize_t w = send(fd, src, (size_t)want, MSG_DONTWAIT | MSG_NOSIGNAL);
                 if (w > 0) { sent[i] += (uint64_t)w; progress = true; }
                 else if (w == 0) { errno = EPIPE; return 0; }
                 else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 0;
             }
-            if (recvd[i] < total) {
+            if (recvd[i] < rtotal[i]) {
                 done = false;
                 const bool in_hdr = recvd[i] < hdr_bytes;
                 char *dst = in_hdr ? rx_hdr + recvd[i] :
-                    (char *)tp->peer_rx[peers[i]] + (recvd[i] - hdr_bytes);
-                uint64_t want = in_hdr ? hdr_bytes - recvd[i] : total - recvd[i];
+                    (char *)dst_payload[i] + (recvd[i] - hdr_bytes);
+                uint64_t want = in_hdr ? hdr_bytes - recvd[i] : rtotal[i] - recvd[i];
                 if (want > 2097152u) want = 2097152u;
                 ssize_t r = recv(fd, dst, (size_t)want, MSG_DONTWAIT);
                 if (r > 0) { recvd[i] += (uint64_t)r; progress = true; }
@@ -3206,7 +3209,8 @@ static int tp3_exchange(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
         struct pollfd pfd[2];
         for (int i = 0; i < 2; i++) {
             pfd[i].fd = tp->peer_fds[peers[i]];
-            pfd[i].events = (short)((sent[i] < total ? POLLOUT : 0) | (recvd[i] < total ? POLLIN : 0));
+            pfd[i].events = (short)((sent[i] < stotal[i] ? POLLOUT : 0) |
+                                    (recvd[i] < rtotal[i] ? POLLIN : 0));
             pfd[i].revents = 0;
         }
         int rc = poll(pfd, 2, remaining > .05 ? 50 : (int)(remaining * 1000.0) + 1);
@@ -3216,6 +3220,18 @@ static int tp3_exchange(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
             if (pfd[i].revents & POLLERR) { errno = EIO; return 0; }
         }
     }
+}
+
+/* Send hdr+payload to both peers and receive both peers' hdr+payload. */
+static int tp3_exchange(ds4_tp *tp, const void *hdr, void *peer_hdr_buf,
+                        size_t hdr_bytes, const void *out, uint64_t bytes,
+                        uint64_t timeout_ms) {
+    int peers[2], n = 0;
+    for (int r = 0; r < 3; r++) if (r != tp->rank) peers[n++] = r;
+    const void *const src[2] = {out, out};
+    void *const dst[2] = {tp->peer_rx[peers[0]], tp->peer_rx[peers[1]]};
+    const uint64_t len[2] = {bytes, bytes};
+    return tp3_exchange_v(tp, hdr, peer_hdr_buf, hdr_bytes, src, len, dst, len, timeout_ms);
 }
 
 /* (r0 + r1) + r2 in IEEE order on every rank, independent of -ffast-math,
@@ -3228,6 +3244,74 @@ static void tp3_reduce(float *dst, const float *a, const float *b, const float *
 #pragma float_control(precise, on)
 #endif
     for (uint64_t i = 0; i < n; i++) dst[i] = (a[i] + b[i]) + c[i];
+}
+
+/* Bulk gates as reduce-scatter + all-gather over the three direct links.
+ * Rank k owns shard k: it receives the peers' shard k, reduces it in the
+ * same (r0 + r1) + r2 order as tp3_reduce, and sends the finished shard to
+ * both peers. Every element is still summed once, in rank order, on one
+ * rank, so the result is bit-identical to the all-to-all path, while each
+ * link direction carries 2/3 of the payload instead of all of it. */
+static uint64_t tp3_shard_off(uint64_t n, int k) {
+    if (k <= 0) return 0;
+    if (k >= 3) return n;
+    return (n * (uint64_t)k / 3u) & ~(uint64_t)15u;
+}
+
+static bool tp3_rsag_enabled(uint32_t kind, uint64_t bytes) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DS4_TP3_RSAG");
+        mode = !(e && e[0] == '0');
+    }
+    return mode && kind == 3 && bytes >= 1048576u;
+}
+
+static int tp3_rsag_gate(ds4_tp *tp, const ds4_tp_linux_gate_header *h,
+                         const float *out, float *in, uint64_t bytes,
+                         uint64_t timeout_ms) {
+    const uint64_t n = bytes / sizeof(float);
+    const int me = tp->rank;
+    int peers[2], np = 0;
+    for (int r = 0; r < 3; r++) if (r != me) peers[np++] = r;
+    uint64_t off[4];
+    for (int k = 0; k < 4; k++) off[k] = tp3_shard_off(n, k);
+    const uint64_t mine = (off[me + 1] - off[me]) * sizeof(float);
+    const void *src[2];
+    void *dst[2];
+    uint64_t sl[2], rl[2];
+    ds4_tp_linux_gate_header peer[2];
+    for (int i = 0; i < 2; i++) {
+        const int p = peers[i];
+        src[i] = out + off[p];
+        sl[i] = (off[p + 1] - off[p]) * sizeof(float);
+        dst[i] = tp->peer_rx[p];
+        rl[i] = mine;
+    }
+    if (!tp3_exchange_v(tp, h, peer, sizeof(*h), src, sl, dst, rl, timeout_ms)) return 0;
+    if (memcmp(h, &peer[0], sizeof(*h)) || memcmp(h, &peer[1], sizeof(*h))) {
+        errno = EPROTO;
+        return 0;
+    }
+    const float *part[3];
+    for (int r = 0; r < 3; r++)
+        part[r] = r == me ? out + off[me] : (const float *)tp->peer_rx[r];
+    tp3_reduce(in + off[me], part[0], part[1], part[2], off[me + 1] - off[me]);
+    ds4_tp_linux_gate_header h2 = *h;
+    h2.kind |= 0x200u;
+    for (int i = 0; i < 2; i++) {
+        const int p = peers[i];
+        src[i] = in + off[me];
+        sl[i] = mine;
+        dst[i] = in + off[p];
+        rl[i] = (off[p + 1] - off[p]) * sizeof(float);
+    }
+    if (!tp3_exchange_v(tp, &h2, peer, sizeof(h2), src, sl, dst, rl, timeout_ms)) return 0;
+    if (memcmp(&h2, &peer[0], sizeof(h2)) || memcmp(&h2, &peer[1], sizeof(h2))) {
+        errno = EPROTO;
+        return 0;
+    }
+    return 1;
 }
 
 static int tp3_gate(ds4_tp *tp, uint32_t kind, uint32_t layer, uint32_t gate,
@@ -3247,7 +3331,9 @@ static int tp3_gate(ds4_tp *tp, uint32_t kind, uint32_t layer, uint32_t gate,
         }
         tp->peer_rx_bytes = bytes;
     }
-    ds4_tp_linux_gate_header h = {DS4_TP3_MAGIC, kind, layer, gate,
+    const bool rsag = tp3_rsag_enabled(kind, bytes);
+    /* The mode is in the header, so ranks that disagree fail the check. */
+    ds4_tp_linux_gate_header h = {DS4_TP3_MAGIC, rsag ? kind | 0x100u : kind, layer, gate,
                                   tp->epoch, seq, bytes}, peer[2];
     static int profile = -1;
     if (profile < 0) profile = getenv("DS4_TP3_PROFILE") != NULL;
@@ -3261,20 +3347,24 @@ static int tp3_gate(ds4_tp *tp, uint32_t kind, uint32_t layer, uint32_t gate,
     uint64_t stall_ms = tp->gate_timeout_ms + grace_ms;
     if (stall_ms < tp->timeout_sec * 1000u) stall_ms = tp->timeout_sec * 1000u;
     const double wait0 = tp_now_sec();
-    if (!tp3_exchange(tp, &h, peer, sizeof(h), out, bytes, stall_ms)) goto fail;
+    if (rsag) {
+        if (!tp3_rsag_gate(tp, &h, (const float *)out, (float *)in, bytes, stall_ms)) goto fail;
+    } else if (!tp3_exchange(tp, &h, peer, sizeof(h), out, bytes, stall_ms)) goto fail;
     const double t1 = tp_now_sec();
     if (t1 - wait0 > (kind == 3 ? 1.0 : 0.25))
         fprintf(stderr, "ds4-tp3: rank %d waited %.2f s for peers at layer %u (%s gate seq %llu)\n",
                 tp->rank, t1 - wait0, layer, kind == 3 ? "bulk" : "decode",
                 (unsigned long long)seq);
-    if (memcmp(&h, &peer[0], sizeof(h)) || memcmp(&h, &peer[1], sizeof(h))) {
-        errno = EPROTO;
-        goto fail;
+    if (!rsag) {
+        if (memcmp(&h, &peer[0], sizeof(h)) || memcmp(&h, &peer[1], sizeof(h))) {
+            errno = EPROTO;
+            goto fail;
+        }
+        const float *src[3];
+        for (int r = 0; r < 3; r++)
+            src[r] = r == tp->rank ? (const float *)out : (const float *)tp->peer_rx[r];
+        tp3_reduce(in, src[0], src[1], src[2], bytes / sizeof(float));
     }
-    const float *src[3];
-    for (int r = 0; r < 3; r++)
-        src[r] = r == tp->rank ? (const float *)out : (const float *)tp->peer_rx[r];
-    tp3_reduce(in, src[0], src[1], src[2], bytes / sizeof(float));
     if (profile) {
         /* Per kind: count, bytes, exchange and reduction seconds. */
         static double stats[4][4];
