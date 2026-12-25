@@ -79106,6 +79106,51 @@ bool ds4_session_has_vision_state(const ds4_session *s) {
     return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
 }
 
+ds4_vision_span *ds4_session_vision_identities(const ds4_session *s,
+                                               size_t *count) {
+    if (count) *count = 0;
+    if (!s) return NULL;
+    /* While a sync runs, sync_images describes the state being built (the
+     * checkpoint identities are a validated prefix of it). */
+    const size_t n = s->sync_image_count ? s->sync_image_count
+                                         : s->checkpoint_image_count;
+    if (n == 0) return NULL;
+    ds4_vision_span *out = calloc(n, sizeof(*out));
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (s->sync_image_count) {
+            out[i].token_start = s->sync_images[i].token_start;
+            out[i].embedding.token_count = s->sync_images[i].embedding.token_count;
+            memcpy(out[i].embedding.fingerprint,
+                   s->sync_images[i].embedding.fingerprint,
+                   sizeof(out[i].embedding.fingerprint));
+        } else {
+            out[i].token_start = s->checkpoint_images[i].token_start;
+            out[i].embedding.token_count = s->checkpoint_images[i].token_count;
+            memcpy(out[i].embedding.fingerprint,
+                   s->checkpoint_images[i].fingerprint,
+                   sizeof(out[i].embedding.fingerprint));
+        }
+    }
+    if (count) *count = n;
+    return out;
+}
+
+bool ds4_session_payload_restores_exact_state(const ds4_session *s) {
+    if (!s || !s->engine || s->distributed) return false;
+    if (ds4_session_is_glm(s) || ds4_session_is_qwen4(s)) return false;
+    if (s->engine->tp.active) {
+#if defined(DS4_ROCM_BUILD) && defined(DS4_HAS_DEEPSEEK41_GPU)
+        /* V4.1 TP restores the replicated frontier on every rank. Other TP
+         * payloads are rebuilt from tokens, which drops image embeddings. */
+        return ds4_session_is_ds41(s);
+#else
+        return false;
+#endif
+    }
+    return true;
+}
+
 static bool ds4_session_vision_range_overlaps(
         const ds4_session *s,
         uint32_t           token_start,
@@ -79219,7 +79264,14 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
 #ifndef DS4_NO_GPU
     if (s) s->dspark_rewind_end = 0;
 #endif
-    if (s && s->checkpoint_valid && !ds4_session_vision_prefix_matches(
+    /* A TP worker follows its leader: the leader runs this check, and an
+     * invalidation there is mirrored before the sync is sent. Workers do not
+     * receive the image identity of a restored disk checkpoint, so their own
+     * check would wrongly refill a prefix that the leader reuses. */
+    const bool tp_worker = s && s->engine && s->engine->tp.active &&
+                           s->engine->tp.rank != 0;
+    if (s && !tp_worker && s->checkpoint_valid &&
+        !ds4_session_vision_prefix_matches(
                      s, s->sync_images, s->sync_image_count)) {
         ds4_session_invalidate(s);
     }
@@ -90643,6 +90695,11 @@ void ds4_session_free_test_checkpoint(ds4_session *s) {
 
 void ds4_session_set_test_images(ds4_session *s,
                                  const ds4_vision_span *images, size_t n) {
+    ds4_session_set_vision_identity(s, images, n);
+}
+
+void ds4_session_set_vision_identity(ds4_session *s,
+                                     const ds4_vision_span *images, size_t n) {
     if (!s) return;
     free(s->checkpoint_images);
     s->checkpoint_images = NULL;

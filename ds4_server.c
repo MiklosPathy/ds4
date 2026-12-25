@@ -11475,14 +11475,36 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
-    /* The payload contains image-conditioned KV rows, but the disk key and
-     * trailer do not contain image fingerprints. Never let generic image
-     * placeholder tokens become a cache hit for a different image.
-     * sync_image_count covers progress-callback writes during prefill;
-     * checkpoint_image_count covers completed sessions. */
+    /* The payload contains image-conditioned KV rows. Key such a state by
+     * image identity (fingerprint and row count) instead of the generic
+     * placeholder tokens, so it can only be found for the same images; the
+     * multimodal lookup also checks the exact tokens. sync images cover
+     * progress-callback writes during prefill, checkpoint images completed
+     * sessions. A store cannot end inside an image. */
+    char *vision_key = NULL;
     if (ds4_session_has_vision_state(slot->session)) {
-        pthread_mutex_unlock(&s->inference_mu);
-        return false;
+        size_t n_images = 0;
+        ds4_vision_span *images =
+            ds4_session_vision_identities(slot->session, &n_images);
+        const ds4_tokens *live = ds4_session_tokens(slot->session);
+        if (images && live && live->len == store_len &&
+            ds4_session_payload_restores_exact_state(slot->session)) {
+            size_t key_len = 0;
+            vision_key = ds4_kvstore_render_vision_key(
+                s->engine, live, store_len, images, n_images, &key_len);
+            if (vision_key && key_len == 0) {
+                free(vision_key);
+                vision_key = NULL;
+            }
+        }
+        free(images);
+        if (!vision_key) {
+            pthread_mutex_unlock(&s->inference_mu);
+            return false;
+        }
+        cache_text_override = vision_key;
+        cache_text_ext = DS4_KVSTORE_EXT_VISION_KEY;
+        cache_text_key = "vision";
     }
     pthread_mutex_lock(&s->kv_mu);
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
@@ -11494,6 +11516,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   &hooks, err, sizeof(err));
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    free(vision_key);
     return ok;
 }
 
@@ -11660,6 +11683,40 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
         if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
     }
     ds4_kvstore_load_result_free(&lr);
+    return loaded;
+}
+
+/* Multimodal disk lookup. On a hit the session holds an exact token prefix of
+ * req->prompt (ending on an image boundary) with its image identities set, and
+ * the caller syncs req->prompt itself. */
+static int kv_cache_try_load_vision(server *s, server_slot *slot,
+                                    const request *req,
+                                    char **loaded_path_out,
+                                    uint8_t *loaded_ext_flags_out) {
+    if (loaded_path_out) *loaded_path_out = NULL;
+    if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
+    if (!s || !slot || !req || !req->image_count || !s->kv.enabled) return 0;
+    if (!ds4_session_payload_restores_exact_state(slot->session)) return 0;
+    size_t key_len = 0;
+    char *key = ds4_kvstore_render_vision_key(s->engine, &req->prompt,
+                                              req->prompt.len, req->images,
+                                              req->image_count, &key_len);
+    if (!key) return 0;
+    ds4_kvstore_load_result lr = {0};
+    ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
+    pthread_mutex_lock(&s->inference_mu);
+    pthread_mutex_lock(&s->kv_mu);
+    int loaded = ds4_kvstore_try_load_vision(&s->kv, s->engine, slot->session,
+                                             key, &req->prompt, req->images,
+                                             req->image_count, &lr, &hooks);
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (loaded > 0) {
+        if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
+        if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
+    }
+    ds4_kvstore_load_result_free(&lr);
+    free(key);
     return loaded;
 }
 
@@ -13891,7 +13948,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    j->req.image_count, cached, prompt_for_sync->len);
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    if (s->kv.enabled && cached == 0 &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
@@ -13906,6 +13963,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
+        }
+    } else if (multimodal && cached == 0) {
+        disk_cached = kv_cache_try_load_vision(s, slot, &j->req,
+                                               &disk_cache_path,
+                                               &disk_cache_ext_flags);
+        if (disk_cached > 0) {
+            cached = disk_cached;
+            cache_source = "disk-vision";
+            prompt_for_sync = &j->req.prompt;
         }
     }
     const bool responses_reasoning_state_preserved =
@@ -14001,7 +14067,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!multimodal && cached == 0 &&
+    if (cached == 0 &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -14012,6 +14078,17 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                                     ds4_token_assistant(s->engine));
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
+        /* A checkpoint cannot end inside an image: move it to the start. */
+        for (size_t i = 0; multimodal && i < j->req.image_count; i++) {
+            const uint64_t start = j->req.images[i].token_start;
+            const uint64_t end = start + j->req.images[i].embedding.token_count;
+            if ((uint64_t)cold_store_len > start &&
+                (uint64_t)cold_store_len < end) {
+                cold_store_len = (int)start;
+                break;
+            }
+        }
+        if (cold_store_len < s->kv.opt.min_tokens) cold_store_len = 0;
     }
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
@@ -14031,7 +14108,15 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        size_t prefix_images = 0;
+        while (multimodal && prefix_images < j->req.image_count &&
+               (uint64_t)j->req.images[prefix_images].token_start +
+               j->req.images[prefix_images].embedding.token_count <=
+               (uint64_t)cold_store_len)
+            prefix_images++;
+        if (server_session_sync_multimodal(s, slot, &prefix,
+                                           j->req.images, prefix_images,
+                                           err, sizeof(err)) != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
             ds4_session_set_progress(slot->session, NULL, NULL);
@@ -14099,7 +14184,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!thinking_live_continuation) thinking_live_clear(s, slot);
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
-    if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    kv_cache_maybe_store_continued(s, slot);
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -14108,7 +14193,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                req_flags,
                now_sec() - t0);
     if (cold_store_len == prompt_for_sync->len) {
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
+        if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, "cold")) {
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -14234,7 +14319,7 @@ decode_again:
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+            kv_cache_maybe_store_continued(s, slot);
         }
         float temperature = j->req.temperature;
         int top_k = j->req.top_k;

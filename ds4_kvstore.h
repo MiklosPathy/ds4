@@ -16,6 +16,9 @@
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define DS4_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
 #define DS4_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
+/* The key renders each image span as its identity (fingerprint and row count)
+ * instead of the placeholder tokens; the payload is image-conditioned. */
+#define DS4_KVSTORE_EXT_VISION_KEY        (1u << 4)
 
 typedef enum {
     DS4_KVSTORE_REASON_UNKNOWN   = 0,
@@ -194,6 +197,25 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_kvstore_load_result *result,
                               const ds4_kvstore_trailer_hooks *hooks,
                               bool responses_protocol);
+/* Render tokens[0..len) as a disk key, with every image span replaced by its
+ * identity. Returns NULL when a span crosses len (no complete state there). */
+char *ds4_kvstore_render_vision_key(ds4_engine *engine,
+                                    const ds4_tokens *tokens, int len,
+                                    const ds4_vision_span *images,
+                                    size_t image_count, size_t *out_len);
+/* Multimodal lookup: key_text is the vision key of the whole prompt. A hit
+ * restores an entry whose tokens are an exact token prefix of prompt that
+ * does not cut an image, and sets the session's image identities to the
+ * request images inside it. The caller syncs the original prompt. */
+int ds4_kvstore_try_load_vision(ds4_kvstore *kc,
+                                ds4_engine *engine,
+                                ds4_session *session,
+                                const char *key_text,
+                                const ds4_tokens *prompt,
+                                const ds4_vision_span *images,
+                                size_t image_count,
+                                ds4_kvstore_load_result *result,
+                                const ds4_kvstore_trailer_hooks *hooks);
 void ds4_kvstore_load_result_free(ds4_kvstore_load_result *result);
 
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,

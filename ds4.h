@@ -478,6 +478,17 @@ bool ds4_session_rebase_vision_state(const ds4_session *s,
 /* True while a session contains, or is actively syncing, image-conditioned
  * state. Such state must not be written to the text-keyed disk KV cache. */
 bool ds4_session_has_vision_state(const ds4_session *s);
+/* Copy of the image identities (token_start, row count, fingerprint; no
+ * embedding data) of the live state, or NULL when there are none. */
+ds4_vision_span *ds4_session_vision_identities(const ds4_session *s,
+                                               size_t *count);
+/* Set the image identities of a checkpoint restored from an authenticated
+ * disk entry (spans must lie inside the restored tokens). */
+void ds4_session_set_vision_identity(ds4_session *s,
+                                     const ds4_vision_span *images, size_t n);
+/* True when ds4_session_load_payload() restores the exact saved state rather
+ * than rebuilding it from tokens (a rebuild would drop image embeddings). */
+bool ds4_session_payload_restores_exact_state(const ds4_session *s);
 bool ds4_session_rewrite_requires_rebuild(int live_len, int canonical_len, int common);
 ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
